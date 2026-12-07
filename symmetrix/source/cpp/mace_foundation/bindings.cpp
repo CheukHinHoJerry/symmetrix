@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #ifdef _OPENMP
@@ -212,7 +213,62 @@ PYBIND11_MODULE(_mace_foundation, m)
                                       energies ? e.mutable_data() : nullptr);
             }
             return py::make_tuple(energy, forces, virial, energies ? py::object(e) : py::none());
-        }, py::arg("x"), py::arg("numbers"), py::arg("cell"), py::arg("pbc"), py::arg("energies") = false);
+        }, py::arg("x"), py::arg("numbers"), py::arg("cell"), py::arg("pbc"), py::arg("energies") = false)
+        // node-feature export and adjoint injection (CUDA): features/adjoints are fp64 [n][node_feature_dim] in the
+        // input atom order and mace's node_feats layout; device pointers (e.g. torch tensor.data_ptr(), same GPU,
+        // contiguous float64) or host numpy arrays
+        .def_property_readonly("has_node_features", &Evaluator::has_node_features)
+        .def_property_readonly("node_feature_dim", &Evaluator::node_feature_dim)
+        .def("compute_features",
+             [](Evaluator& self, Array<double> x, Array<int> numbers, Array<double> cell, Array<bool> pbc,
+                std::uintptr_t out_ptr) -> py::object {
+            const int n = int(numbers.size());
+            if (x.size() != 3*n or cell.size() != 9 or pbc.size() != 3)
+                throw std::invalid_argument("expected x[n][3], numbers[n], cell[3][3], pbc[3]");
+            if (out_ptr) {
+                py::gil_scoped_release release;
+                self.compute_features(n, x.data(), numbers.data(), cell.data(), pbc.data(),
+                                      reinterpret_cast<double*>(out_ptr), true);
+                return py::none();
+            }
+            Array<double> f({n, self.node_feature_dim()});
+            {
+                py::gil_scoped_release release;
+                self.compute_features(n, x.data(), numbers.data(), cell.data(), pbc.data(), f.mutable_data(), false);
+            }
+            return std::move(f);
+        }, py::arg("x"), py::arg("numbers"), py::arg("cell"), py::arg("pbc"), py::arg("out_ptr") = 0,
+           "Forward pass; returns node_feats[n][node_feature_dim] (host) or writes them to the device pointer "
+           "out_ptr (synchronised on return). Must be followed by compute_with_adjoint.")
+        .def("compute_with_adjoint",
+             [](Evaluator& self, py::object adjoint, std::uintptr_t adjoint_ptr, bool energies) {
+            if (adjoint.is_none() == (adjoint_ptr == 0))
+                throw std::invalid_argument("give exactly one of adjoint (host array) and adjoint_ptr (device)");
+            const int n = self.pending_feature_atoms();
+            if (n <= 0)
+                throw std::runtime_error("MACEFoundation: compute_with_adjoint must follow compute_features");
+            Array<double> a;
+            if (not adjoint.is_none()) {
+                a = Array<double>::ensure(adjoint);
+                if (not a or a.ndim() != 2 or a.shape(0) != n or a.shape(1) != self.node_feature_dim())
+                    throw std::invalid_argument("expected adjoint[n][node_feature_dim] (float64)");
+            }
+            Array<double> forces({n, 3});
+            Array<double> virial(6);
+            Array<double> e(energies ? n : 0);
+            double energy;
+            {
+                py::gil_scoped_release release;
+                energy = self.compute_with_adjoint(adjoint.is_none() ? reinterpret_cast<const double*>(adjoint_ptr)
+                                                                     : a.data(),
+                                                   adjoint.is_none(), forces.mutable_data(), virial.mutable_data(),
+                                                   energies ? e.mutable_data() : nullptr);
+            }
+            return py::make_tuple(energy, forces, virial, energies ? py::object(e) : py::none());
+        }, py::arg("adjoint") = py::none(), py::arg("adjoint_ptr") = 0, py::arg("energies") = false,
+           "Finishes the evaluation started by compute_features with dE/dnode_feats = adjoint (host [n][dim]) or "
+           "adjoint_ptr (device, fp64 [n][dim], ready on return of the caller's stream); returns (energy, forces, "
+           "virial, energies) of the backbone with forces/virial including -d<node_feats, adjoint>.");
 
     m.def("neighbor_list", [](Array<double> x, Array<double> cell, Array<bool> pbc, double cutoff) {
         const int n = int(x.size()/3);

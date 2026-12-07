@@ -284,6 +284,12 @@ def extract_mace_data_nonlinear(
     output["H2_weights_for_M0"] = [(W_lin0[0] @ W_skip1).flatten().tolist()] * T
     output["H2_bias"] = [(sc0[i] @ W_skip1).tolist() for i in index]
     output["H2_weights_for_M1"] = _block(prod_1.linear, 0, 0).flatten().tolist()
+    # node-feature export (heads reading the backbone): layer-1 product output = M0_l W_lin0[l] + sc0 (l = 0),
+    # layer-2 product output = M1 W_lin1 + (layer-1 scalars) W_skip1; the loader checks these against the folded
+    # H2_weights_for_M0 = W_lin0[0] W_skip1 and H2_bias = sc0 W_skip1
+    output["node_feats_1_weights"] = [W_lin0[l].flatten().tolist() for l in range(L_max + 1)]
+    output["node_feats_1_bias"] = [sc0[i].tolist() for i in index]
+    output["node_feats_2_skip_weights"] = W_skip1.flatten().tolist()
     output["readout_1_weights_for_M0"] = (
         scale * (W_lin0[0] @ readout_1)[:, 0]
     ).tolist()

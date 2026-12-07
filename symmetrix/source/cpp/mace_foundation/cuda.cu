@@ -159,7 +159,19 @@ struct MACEFoundationCUDA : Evaluator {
     ~MACEFoundationCUDA() override;
     double compute(int n, const double* x, const int* numbers, const double* cell, const bool* pbc,
                    double* forces, double* virial, double* energies) override;
+    bool has_node_features() const override { return mace.has_features; }
+    int node_feature_dim() const override { return mace.feature_dim; }
+    int pending_feature_atoms() const override { return features_pending ? natoms : 0; }
+    void compute_features(int n, const double* x, const int* numbers, const double* cell, const bool* pbc,
+                          double* out, bool out_on_device) override;
+    double compute_with_adjoint(const double* adj, bool adj_on_device, double* forces, double* virial,
+                                double* energies) override;
+    void prepare(int n, const double* x, const int* numbers, const double* cell, const bool* pbc);
+    std::vector<const void*> graph_key(const Atoms&, const Graph<Precision>&) const;
     template <class Sh> double compute_shape(int, const double*, const double*, double*, double*, double*);
+    template <class Sh> void features_shape(int, const double*, const double*, double*, bool);
+    template <class Sh> double adjoint_shape(const double*, bool, double*, double*, double*);
+    double finish(int n, const Graph<Precision>&, double*, double*, double*);
     template <class Sh>
     void compute_node_energies_forces(const Model<Precision>&, const Graph<Precision>&, const Atoms&, bool);
     void compute_edges(const Model<Precision>&, const Graph<Precision>&, const Atoms&);
@@ -176,6 +188,11 @@ struct MACEFoundationCUDA : Evaluator {
     Buffer<int> nl_first, nl_j, nl_S;
     cudaGraphExec_t graph = nullptr;
     std::vector<const void*> captured;
+    // node-feature export: graph A = forward + export, graph B = adjoint injection + reverse + forces
+    cudaGraphExec_t graph_fwd = nullptr, graph_rev = nullptr;
+    std::vector<const void*> captured_fwd, captured_rev;
+    Buffer<double> feat, adj_in;
+    bool features_pending = false;
 };
 
 template <class Precision, bool mixed>
@@ -188,6 +205,8 @@ template <class Precision, bool mixed>
 MACEFoundationCUDA<Precision, mixed>::~MACEFoundationCUDA()
 {
     if (graph) cudaGraphExecDestroy(graph);
+    if (graph_fwd) cudaGraphExecDestroy(graph_fwd);
+    if (graph_rev) cudaGraphExecDestroy(graph_rev);
 }
 
 template <class Precision, bool mixed>
@@ -195,7 +214,20 @@ double MACEFoundationCUDA<Precision, mixed>::compute(int n, const double* x, con
                                                      const double* cell, const bool* pbc,
                                                  double* forces, double* virial, double* energies) {
     std::fill(virial, virial + 6, 0.0);
+    features_pending = false;
     if (n == 0) return 0;
+    prepare(n, x, numbers, cell, pbc);
+    double energy = 0;
+    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
+        energy = this->template compute_shape<decltype(s)>(n, x, cell, forces, virial, energies);
+    });
+    return energy;
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::prepare(int n, const double* x, const int* numbers, const double* cell,
+                                                   const bool* pbc)
+{
     bool rebuild = n != natoms or not std::equal(numbers, numbers + n, numbers0.begin()) or not std::equal(cell,
             cell + 9, cell0.begin())
                    or not std::equal(pbc, pbc + 3, pbc0.begin());
@@ -254,11 +286,152 @@ double MACEFoundationCUDA<Precision, mixed>::compute(int n, const double* x, con
         numbers0.assign(numbers, numbers + n);
         pbc0 = {pbc[0], pbc[1], pbc[2]};
     }
+}
+
+template <class Precision, bool mixed>
+std::vector<const void*> MACEFoundationCUDA<Precision, mixed>::graph_key(const Atoms& A, const Graph<Precision>& G) const
+{
+    std::vector<const void*> key = {(const void*)(long)mace.N, A.x, A.cell, A.first, A.j, A.S, A.f,
+        G.atom, G.elem, G.row_of_atom, G.count, G.start, G.seg, G.elem_all, G.geometry, G.neigh_indices, G.row_pair,
+        G.edge_forces, G.Phi0, G.A0, G.M0, G.H1,
+        G.Phi1, G.A1, G.H1_adj, G.A1_adj, G.dPhi1, G.M0_adj, G.A0_adj, G.Phi0_adj, G.s0, G.s1, G.dot0, G.dot1,
+        G.node_energies, mace.scan_storage.p, G.X0, G.X1, G.Tg, G.T_adj, G.X_adj, G.B1, G.B1_adj, G.M0s_adj,
+        G.M1, G.M1_adj};
+    for (const auto& [b, e, t] : mace.segments)
+        key.insert(key.end(), {(const void*)(long)b, (const void*)(long)e, (const void*)(long)t});
+    return key;
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::compute_features(int n, const double* x, const int* numbers,
+                                                            const double* cell, const bool* pbc, double* out,
+                                                            bool out_on_device)
+{
+    features_pending = false;
+    if (not mace.has_features)
+        throw std::runtime_error("MACEFoundation: the model file has no node-feature data; extract it again with "
+                                 "this Symmetrix");
+    if (n == 0) throw std::invalid_argument("MACEFoundation: compute_features needs at least one atom");
+    prepare(n, x, numbers, cell, pbc);
+    mace.reserve_features();
+    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
+        this->template features_shape<decltype(s)>(n, x, cell, out, out_on_device);
+    });
+    features_pending = true;
+}
+
+template <class Precision, bool mixed>
+double MACEFoundationCUDA<Precision, mixed>::compute_with_adjoint(const double* adj, bool adj_on_device,
+                                                                  double* forces, double* virial, double* energies)
+{
+    if (not features_pending)
+        throw std::runtime_error("MACEFoundation: compute_with_adjoint must follow compute_features (one call each, "
+                                 "same evaluator, no other compute in between)");
+    features_pending = false;
+    std::fill(virial, virial + 6, 0.0);
     double energy = 0;
     with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
-        energy = this->template compute_shape<decltype(s)>(n, x, cell, forces, virial, energies);
+        energy = this->template adjoint_shape<decltype(s)>(adj, adj_on_device, forces, virial, energies);
     });
     return energy;
+}
+
+template <class Precision, bool mixed>
+template <class Sh>
+void MACEFoundationCUDA<Precision, mixed>::features_shape(int n, const double* x, const double* cell, double* out,
+                                                          bool out_on_device)
+{
+    CHECK(cudaMemcpyAsync(xd, x, 3*(size_t)n*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
+    CHECK(cudaMemcpyAsync(celld, cell, 9*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
+    const Model<Precision> M = mace.model();
+    const Graph<Precision> G = mace.graph();
+    const Atoms A{xd, celld, nl_first, nl_j, nl_S, fd};
+    const size_t D = (size_t)mace.feature_dim;
+    if (not out_on_device) feat.reserve((size_t)n*D);
+    double* dst = out_on_device ? out : feat.p;
+    std::vector<const void*> key = graph_key(A, G);
+    key.insert(key.end(), {mace.NF1.p, mace.NF2.p, dst});
+    if (key != captured_fwd) {
+        if (graph_fwd) CHECK(cudaGraphExecDestroy(graph_fwd));
+        graph_fwd = nullptr;
+        captured_fwd.clear();
+        cudaGraph_t g;
+        CHECK(cudaStreamBeginCapture(mace.stream, cudaStreamCaptureModeThreadLocal));
+        compute_edges(M, G, A);
+        mace.template compute_first_layer<Sh>(M, G);
+        mace.template compute_second_layer<Sh>(M, G);
+        mace.template compute_readouts<Sh>(M, G);
+        mace.template compute_node_features<Sh>(M, G, dst);
+        CHECK(cudaStreamEndCapture(mace.stream, &g));
+        CHECK(cudaGraphInstantiate(&graph_fwd, g, 0));
+        CHECK(cudaGraphDestroy(g));
+        captured_fwd = key;
+    }
+    CHECK(cudaGraphLaunch(graph_fwd, mace.stream));
+    if (not out_on_device)
+        CHECK(cudaMemcpyAsync(out, feat, (size_t)n*D*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
+    CHECK(cudaStreamSynchronize(mace.stream));
+    if (*mace.err & ERR_SHORT) {
+        *mace.err = 0;
+        throw std::runtime_error("MACEFoundation: a pair is closer than the model's r_min");
+    }
+}
+
+template <class Precision, bool mixed>
+template <class Sh>
+double MACEFoundationCUDA<Precision, mixed>::adjoint_shape(const double* adj, bool adj_on_device, double* forces,
+                                                           double* virial, double* energies)
+{
+    const int n = natoms;
+    const size_t D = (size_t)mace.feature_dim;
+    if (not adj_on_device) {
+        adj_in.reserve((size_t)n*D);
+        CHECK(cudaMemcpyAsync(adj_in, adj, (size_t)n*D*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
+    }
+    const double* src = adj_on_device ? adj : adj_in.p;
+    const Model<Precision> M = mace.model();
+    Graph<Precision> G = mace.graph();
+    G.M0_inj = mace.M0_inj;
+    const Atoms A{xd, celld, nl_first, nl_j, nl_S, fd};
+    std::vector<const void*> key = graph_key(A, G);
+    key.insert(key.end(), {mace.GIN1.p, mace.GIN2.p, mace.M0_inj.p, src});
+    if (key != captured_rev) {
+        if (graph_rev) CHECK(cudaGraphExecDestroy(graph_rev));
+        graph_rev = nullptr;
+        captured_rev.clear();
+        cudaGraph_t g;
+        CHECK(cudaStreamBeginCapture(mace.stream, cudaStreamCaptureModeThreadLocal));
+        mace.template inject_feature_adjoints<Sh>(M, G, src);
+        mace.template reverse_second_layer<Sh>(M, G);
+        mace.template reverse_first_layer<Sh>(M, G);
+        compute_forces(M, G, A);
+        CHECK(cudaStreamEndCapture(mace.stream, &g));
+        CHECK(cudaGraphInstantiate(&graph_rev, g, 0));
+        CHECK(cudaGraphDestroy(g));
+        captured_rev = key;
+    }
+    CHECK(cudaGraphLaunch(graph_rev, mace.stream));
+    return finish(n, G, forces, virial, energies);
+}
+
+template <class Precision, bool mixed>
+double MACEFoundationCUDA<Precision, mixed>::finish(int n, const Graph<Precision>& G, double* forces, double* virial,
+                                                    double* energies)
+{
+    CHECK(cudaMemsetAsync(mace.outputs, 0, 7*sizeof(double), mace.stream));
+    k_outputs<<<blocks(mace.N, WARPS), 32*WARPS, 0, mace.stream>>>(G, energies ? eatom.p : nullptr, mace.outputs);
+    double out[7];
+    CHECK(cudaMemcpyAsync(out, mace.outputs, sizeof(out), cudaMemcpyDeviceToHost, mace.stream));
+    CHECK(cudaMemcpyAsync(forces, fd, 3*(size_t)n*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
+    if (energies)
+        CHECK(cudaMemcpyAsync(energies, eatom, (size_t)n*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
+    CHECK(cudaStreamSynchronize(mace.stream));
+    if (*mace.err & ERR_SHORT) {
+        *mace.err = 0;
+        throw std::runtime_error("MACEFoundation: a pair is closer than the model's r_min");
+    }
+    std::copy(out + 1, out + 7, virial);
+    return out[0];
 }
 
 template <class Precision, bool mixed>
@@ -273,14 +446,7 @@ double MACEFoundationCUDA<Precision, mixed>::compute_shape(int n, const double* 
     const Graph<Precision> G = mace.graph();
     const Atoms A{xd, celld, nl_first, nl_j, nl_S, fd};
 
-    std::vector<const void*> key = {(const void*)(long)mace.N, A.x, A.cell, A.first, A.j, A.S, A.f,
-        G.atom, G.elem, G.row_of_atom, G.count, G.start, G.seg, G.elem_all, G.geometry, G.neigh_indices, G.row_pair,
-        G.edge_forces, G.Phi0, G.A0, G.M0, G.H1,
-        G.Phi1, G.A1, G.H1_adj, G.A1_adj, G.dPhi1, G.M0_adj, G.A0_adj, G.Phi0_adj, G.s0, G.s1, G.dot0, G.dot1,
-        G.node_energies, mace.scan_storage.p, G.X0, G.X1, G.Tg, G.T_adj, G.X_adj, G.B1, G.B1_adj, G.M0s_adj,
-        G.M1, G.M1_adj};
-    for (const auto& [b, e, t] : mace.segments)
-        key.insert(key.end(), {(const void*)(long)b, (const void*)(long)e, (const void*)(long)t});
+    const std::vector<const void*> key = graph_key(A, G);
     const bool capture = key != captured;
     compute_node_energies_forces<Sh>(M, G, A, capture);
     if (capture) captured = key;

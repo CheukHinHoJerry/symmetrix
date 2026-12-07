@@ -55,6 +55,7 @@ template <class real> struct Graph {
     double* node_energies;
     unsigned* err;
     real *X0, *X1, *Tg, *T_adj, *X_adj, *B1, *B1_adj, *M0s_adj, *M1, *M1_adj;
+    real* M0_inj;  // node-feature adjoint injected into \bar{M}^{(0)} (nullptr: none; set only by compute_with_adjoint)
 };
 
 }  // namespace mace_foundation
@@ -199,6 +200,19 @@ Buffer<Precision> z_weights_for_M0, z_weights_for_M1, z_bias;
 Buffer<Precision> readout_1_weights_for_M0, readout_2_weights_2;
 Precision readout_2_scale_factor;
 Buffer<Precision> M0s_adj;
+
+// Node-feature export and adjoint injection (heads reading the backbone, e.g. LSC charges)
+// NF1_l = M0_l W_lin0[l] (+ b_{a_i} for l = 0) = layer-1 product output; NF2 = M1 W_lin1 + NF1_0 W_skip1 = layer-2
+// product output (mace ScaleShiftMACE node_feats). Adjoints \bar{NF} (dE/dNF of the head) are injected as
+// \bar{M}^{(1)} += \bar{NF2} W_lin1^T,  \bar{M}^{(0)}_l += (\bar{NF1}_l + \delta_{l0} \bar{NF2} W_skip1^T) W_lin0[l]^T.
+bool has_features = false;
+int feature_dim = 0;
+Buffer<Precision> NF1_weights, NF1_bias, NF2_weights, NF2_skip;
+Buffer<Precision> NF1, NF2, GIN1, GIN2, M0_inj;
+void reserve_features();
+template <class Sh> void compute_node_features(const Model<Precision>&, const Graph<Precision>&, double*);
+template <class Sh> void inject_feature_adjoints(const Model<Precision>&, const Graph<Precision>&, const double*);
+void blas_gemm(bool, int, int, int, const Precision*, int, const Precision*, Precision*, int, double);
 
 // Matrix products
 std::vector<GemmDesc<Precision>> queue;
@@ -659,6 +673,8 @@ __global__ void __launch_bounds__(Sh::CN) k_M_reverse(Model<real> M, Graph<real>
     if constexpr (LAYER == 0) {
         for (int LM = 0; LM < NO; ++LM) g[LM] = G.M0_adj[row(LM, n, G.N)*C + k];
         g[0] += G.M0s_adj[(long)n*C + k];
+        if (G.M0_inj)
+            for (int LM = 0; LM < NO; ++LM) g[LM] += G.M0_inj[row(LM, n, G.N)*C + k];
     } else {
         g[0] = G.M1_adj[(long)n*C + k];
     }
@@ -918,6 +934,46 @@ __global__ void __launch_bounds__(Sh::CN) k_gate_reverse(Model<real> M, Graph<re
 template <class Sh, class real> __global__ void k_h1_bias(Model<real> M, Graph<real> G) {
     const long i = (long)blockIdx.x*blockDim.x + threadIdx.x;
     if (i < (long)G.N*Sh::C) G.H1[i] += M.H1_bias[(long)G.elem[i/Sh::C]*Sh::C + i%Sh::C];
+}
+
+// Node-feature export for heads that read the backbone (LSC charges): per atom, in the input atom order and the
+// layout of mace ScaleShiftMACE's "node_feats" output = [layer-1 product output (CN x 0e + CN x 1o, e3nn mul_ir:
+// index CN*l^2 + c*(2l+1) + m) | layer-2 product output (CN x 0e)]. Symmetrix's rows are element-sorted and its
+// edge vectors are x_j - x_i (mace: x_i - x_j), so odd-l features change sign.
+__host__ __device__ constexpr int feature_sign(int l) { return l%2 ? -1 : 1; }
+template <class Sh, class real>
+__global__ void __launch_bounds__(Sh::CN) k_nf1_bias(Graph<real> G, const real* bias, real* NF1) {
+    const int n = blockIdx.x;
+    const int k = threadIdx.x;
+    NF1[(long)n*Sh::CN + k] += bias[(long)G.elem[n]*Sh::CN + k];
+}
+template <class Sh, class real>
+__global__ void __launch_bounds__(Sh::CN) k_feat_export(Graph<real> G, const real* NF1, const real* NF2, double* out) {
+    constexpr int CN = Sh::CN;
+    constexpr long D = (long)Sh::num_LM*CN + CN;
+    const int i = blockIdx.x;
+    const int k = threadIdx.x;
+    const int n = G.row_of_atom[i];
+    double* o = out + i*D;
+    for (int lm = 0; lm < Sh::num_LM; ++lm) {
+        const int l = lm_l(lm);
+        o[(long)CN*l*l + k*(2*l + 1) + lm - l*l] = feature_sign(l)*(double)NF1[row(lm, n, G.N)*CN + k];
+    }
+    o[(long)Sh::num_LM*CN + k] = (double)NF2[(long)n*CN + k];
+}
+template <class Sh, class real>
+__global__ void __launch_bounds__(Sh::CN) k_feat_import(Graph<real> G, const double* adj, real* G1, real* G2) {
+    constexpr int CN = Sh::CN;
+    constexpr long D = (long)Sh::num_LM*CN + CN;
+    const int i = blockIdx.x;
+    const int k = threadIdx.x;
+    const int n = G.row_of_atom[i];
+    const double* a = adj + i*D;
+    for (int lm = 0; lm < Sh::num_LM; ++lm) {
+        const int l = lm_l(lm);
+        G1[row(lm, n, G.N)*CN + k] = real(feature_sign(l)*a[(long)CN*l*l + k*(2*l + 1) + lm - l*l]);
+    }
+    G2[(long)n*CN + k] = real(a[(long)Sh::num_LM*CN + k]);
 }
 
 template <class real> __global__ void k_outputs(Graph<real> G, double* eatom, double* out) {
@@ -1531,6 +1587,68 @@ void MACEFoundationCuda<Precision, mixed>::reverse_first_layer(
 }
 
 template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::blas_gemm(
+    bool trans, int m, int n, int k, const Precision* a, int lda, const Precision* w, Precision* c, int ldc, double beta)
+{
+    // C[m][n] = A[m][k] W + beta C (W row-major [k][n]), or A W^T + beta C (trans: W row-major [n][k]); cuBLAS in the
+    // model's precision on the model's stream (also for float32-mixed: these products stay out of the fp16 path)
+    if (m <= 0) return;
+    const Precision one = 1;
+    const Precision b = Precision(beta);
+    if constexpr (std::is_same_v<Precision, double>)
+        CHECK(cublasDgemm(blas, trans ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &one, w, trans ? k : n, a,
+                          lda, &b, c, ldc));
+    else
+        CHECK(cublasSgemm(blas, trans ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &one, w, trans ? k : n, a,
+                          lda, &b, c, ldc));
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::reserve_features()
+{
+    const long nn = N;
+    const long CN = num_channels_node;
+    NF1.reserve(nn*num_LM*CN);
+    NF2.reserve(nn*CN);
+    GIN1.reserve(nn*num_LM*CN);
+    GIN2.reserve(nn*CN);
+    M0_inj.reserve(nn*num_LM*CN);
+}
+
+template <class Precision, bool mixed>
+template <class Sh>
+void MACEFoundationCuda<Precision, mixed>::compute_node_features(
+    const Model<Precision>&, const Graph<Precision>& G, double* out)
+{
+    // NF1_{i,klm} = \sum_{k'} M^{(0)}_{i,k'lm} w^{lin0}_{l,k'k} + \delta_{l0} b_{a_i,k}
+    // NF2_{i,k} = \sum_{k'} M^{(1)}_{i,k'} w^{lin1}_{k'k} + \sum_{k'} NF1_{i,k'00} w^{skip1}_{k'k}
+    constexpr int CN = Sh::CN;
+    for (int L = 0; L <= Sh::L_max; ++L)
+        blas_gemm(false, N*(2*L+1), CN, CN, G.M0 + (long)N*L*L*CN, CN, NF1_weights + (long)L*CN*CN,
+                  NF1 + (long)N*L*L*CN, CN, 0);
+    k_nf1_bias<Sh><<<N, CN, 0, stream>>>(G, NF1_bias.p, NF1.p);
+    blas_gemm(false, N, CN, CN, G.M1, CN, NF2_weights, NF2, CN, 0);
+    blas_gemm(false, N, CN, CN, NF1, CN, NF2_skip, NF2, CN, 1);
+    k_feat_export<Sh><<<N, CN, 0, stream>>>(G, NF1.p, NF2.p, out);
+}
+
+template <class Precision, bool mixed>
+template <class Sh>
+void MACEFoundationCuda<Precision, mixed>::inject_feature_adjoints(
+    const Model<Precision>&, const Graph<Precision>& G, const double* adj)
+{
+    // \bar{M}^{(1)}_{i,k'} += \sum_k \bar{NF2}_{i,k} w^{lin1}_{k'k}  (after the readouts wrote \bar{M}^{(1)})
+    // \bar{NF1}_{i,k'00} += \sum_k \bar{NF2}_{i,k} w^{skip1}_{k'k},  \bar{M}^{(0)}_{i,k'lm} += \sum_k \bar{NF1}_{i,klm} w^{lin0}_{l,k'k}
+    constexpr int CN = Sh::CN;
+    k_feat_import<Sh><<<N, CN, 0, stream>>>(G, adj, GIN1.p, GIN2.p);
+    blas_gemm(true, N, CN, CN, GIN2, CN, NF2_weights, G.M1_adj, CN, 1);
+    blas_gemm(true, N, CN, CN, GIN2, CN, NF2_skip, GIN1, CN, 1);
+    for (int L = 0; L <= Sh::L_max; ++L)
+        blas_gemm(true, N*(2*L+1), CN, CN, GIN1 + (long)N*L*L*CN, CN, NF1_weights + (long)L*CN*CN,
+                  M0_inj + (long)N*L*L*CN, CN, 0);
+}
+
+template <class Precision, bool mixed>
 void MACEFoundationCuda<Precision, mixed>::gemm(
     bool trans, int m, int n, int k, const Precision* a, int lda, const Weight& W, long offset, Precision* c,
     int ldc, int slot)
@@ -1899,6 +2017,68 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
         zbl.upload(z, 0);
         for (int q = 0; q < 4; ++q) zbl_c[q] = Precision(c[q]);
         zbl_p = int(js.at("zbl_p").get<double>());
+    }
+
+    // node-feature export data (optional; extract_mace_data_nonlinear writes it). Fail closed: gated presets with
+    // L_max <= 1 only (the layouts the export was validated on), and the new weights must reproduce the folded ones.
+    has_features = false;
+    feature_dim = 0;
+    if (js.contains("node_feats_1_weights") or js.contains("node_feats_1_bias") or js.contains("node_feats_2_skip_weights")) {
+        if (not gated or L_max > 1)
+            throw std::runtime_error(prefix + "node-feature export is implemented for gated models with L_max <= 1 "
+                                              "only");
+        const auto w1 = js.at("node_feats_1_weights").get<std::vector<std::vector<double>>>();
+        const auto b1 = js.at("node_feats_1_bias").get<std::vector<std::vector<double>>>();
+        const auto ws = js.at("node_feats_2_skip_weights").get<std::vector<double>>();
+        const auto wm = js.at("H2_weights_for_M1").get<std::vector<double>>();
+        const auto wh = js.at("H2_weights_for_M0").get<std::vector<std::vector<double>>>();
+        const auto hb = js.at("H2_bias").get<std::vector<std::vector<double>>>();
+        const long cn = CN;
+        bool ok = int(w1.size()) == L_max + 1 and int(b1.size()) == T and long(ws.size()) == cn*cn
+                  and long(wm.size()) == cn*cn and int(wh.size()) == T and int(hb.size()) == T;
+        for (const auto& w : w1) ok = ok and long(w.size()) == cn*cn;
+        for (int t = 0; ok and t < T; ++t) ok = long(b1[t].size()) == cn and long(wh[t].size()) == cn*cn
+                                                and long(hb[t].size()) == cn;
+        if (not ok) throw std::runtime_error(prefix + "unexpected node-feature weights");
+        // H2_weights_for_M0 = W_lin0[0] W_skip1 and H2_bias = b W_skip1 (same model, same extraction)
+        std::vector<double> prod((size_t)cn*cn, 0.0);
+        for (long i = 0; i < cn; ++i)
+            for (long q = 0; q < cn; ++q) {
+                const double a = w1[0][i*cn + q];
+                for (long j = 0; j < cn; ++j) prod[i*cn + j] += a*ws[q*cn + j];
+            }
+        double num_w = 0;
+        double den_w = 0;
+        double num_b = 0;
+        double den_b = 0;
+        for (int t = 0; t < T; ++t) {
+            for (long q = 0; q < cn*cn; ++q) {
+                num_w = std::max(num_w, std::abs(prod[q] - wh[t][q]));
+                den_w = std::max(den_w, std::abs(wh[t][q]));
+            }
+            for (long j = 0; j < cn; ++j) {
+                double s = 0;
+                for (long q = 0; q < cn; ++q) s += b1[t][q]*ws[q*cn + j];
+                num_b = std::max(num_b, std::abs(s - hb[t][j]));
+                den_b = std::max(den_b, std::abs(hb[t][j]));
+            }
+        }
+        if (not (num_w <= 1e-10*den_w and num_b <= 1e-10*std::max(den_b, 1e-300)))
+            throw std::runtime_error(prefix + "node-feature weights do not reproduce H2_weights_for_M0/H2_bias "
+                                              "(max deviations " + std::to_string(num_w) + ", " + std::to_string(num_b)
+                                     + "); extract the model again");
+        std::vector<Precision> v;
+        for (const auto& w : w1) for (double x : w) v.push_back(Precision(x));
+        NF1_weights.upload(v, 0);
+        v.clear();
+        for (const auto& r : b1) for (double x : r) v.push_back(Precision(x));
+        NF1_bias.upload(v, 0);
+        v.assign(ws.begin(), ws.end());
+        NF2_skip.upload(v, 0);
+        v.assign(wm.begin(), wm.end());
+        NF2_weights.upload(v, 0);
+        has_features = true;
+        feature_dim = num_LM*CN + CN;
     }
 
     if (fp16_gemms) {

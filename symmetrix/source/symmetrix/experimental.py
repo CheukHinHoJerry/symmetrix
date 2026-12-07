@@ -34,6 +34,73 @@ class MACEFoundation(BaseCalculator):
         if a.pbc.all():
             self.results["stress"] = _stress(virial, a)
 
+    # ----- node-feature export and adjoint injection (CUDA; heads that read the backbone, e.g. LSC charges) -----
+    @property
+    def node_feature_dim(self):
+        """Width of mace ScaleShiftMACE's node_feats ([layer-1 product output | layer-2 product output]); 0 if the
+        model file has no node-feature data."""
+        return self.evaluator.node_feature_dim
+
+    def compute_features(self, atoms, out=None):
+        """Forward pass on atoms; returns the node_feats [n, node_feature_dim] (float64, input atom order, mace's
+        e3nn layout). out=None: a numpy array; else a contiguous float64 CUDA torch tensor of that shape on the
+        evaluator's device, written in place (ready when this returns) and returned. Follow with
+        compute_with_adjoint (no other compute on this calculator in between)."""
+        a = atoms
+        self._feature_natoms = None
+        if out is None:
+            f = self.evaluator.compute_features(a.positions, a.numbers, a.cell.array, a.pbc)
+        else:
+            _check_device_tensor(out, (len(a), self.node_feature_dim))
+            self.evaluator.compute_features(a.positions, a.numbers, a.cell.array, a.pbc, out.data_ptr())
+            f = out
+        self._feature_natoms = len(a)
+        self._feature_atoms = a
+        return f
+
+    def compute_with_adjoint(self, adjoint, energies=False):
+        """Finishes the evaluation started by compute_features with adjoint = dE_head/dnode_feats (numpy array, or a
+        contiguous float64 CUDA torch tensor [n, node_feature_dim]; the caller's current stream is synchronised).
+        Returns a dict: energy (backbone only), forces and stress (backbone, including -d<node_feats, adjoint>/dx
+        and the matching virial at fixed adjoint), energies (optional)."""
+        if self._feature_natoms is None:
+            raise RuntimeError("compute_with_adjoint must follow compute_features")
+        shape = (self._feature_natoms, self.node_feature_dim)
+        a = self._feature_atoms
+        self._feature_natoms = None
+        if getattr(adjoint, "is_cuda", False):
+            import torch
+
+            _check_device_tensor(adjoint, shape)
+            torch.cuda.current_stream(adjoint.device).synchronize()
+            res = self.evaluator.compute_with_adjoint(adjoint_ptr=adjoint.data_ptr(), energies=energies)
+        else:
+            adjoint = np.ascontiguousarray(adjoint, dtype=np.float64)
+            if adjoint.shape != shape:
+                raise ValueError(f"expected an adjoint of shape {shape}, not {adjoint.shape}")
+            res = self.evaluator.compute_with_adjoint(adjoint=adjoint, energies=energies)
+        energy, forces, virial, eatoms = res
+        out = {"energy": energy, "forces": forces, "virial": virial}
+        if eatoms is not None:
+            out["energies"] = eatoms
+        if a.pbc.all():
+            out["stress"] = _stress(virial, a)
+        return out
+
+    _feature_natoms = None
+    _feature_atoms = None
+
+
+def _check_device_tensor(t, shape):
+    import torch
+
+    if not (isinstance(t, torch.Tensor) and t.is_cuda and t.dtype == torch.float64 and t.is_contiguous()):
+        raise TypeError("expected a contiguous float64 CUDA torch tensor")
+    if tuple(t.shape) != tuple(shape):
+        raise ValueError(f"expected a tensor of shape {tuple(shape)}, not {tuple(t.shape)}")
+    if t.device.index is not None and t.device.index != torch.cuda.current_device():
+        raise ValueError("the tensor must be on the current CUDA device (the evaluator's)")
+
 
 class NequIPFoundation(BaseCalculator):
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
