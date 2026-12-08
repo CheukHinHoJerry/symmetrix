@@ -19,6 +19,8 @@ def extract_mace_data(
     num_spline_points=1024,
     r_min=0.5,
     compression_margin=None,
+    node_features=False,
+    node_classes=None,
 ):
     """Extract data from pytorch model file into structure that can be
     written as symmetrix JSON data file
@@ -39,6 +41,13 @@ def extract_mace_data(
         compress the first-layer radial basis to 32 functions per ordered pair if
         its error stays below this fraction of the spline error; off by default
         because the compression error is systematic and shifts the pressure
+    node_features: bool, default False
+        also write the data for the CUDA node-feature export and adjoint injection
+        (heads that read the backbone's node features)
+    node_classes: list((int, int, array)), default None
+        instead of species: (code, atomic number, node embedding) per atom class,
+        for models whose node embedding depends on more than the element (e.g. on a
+        formal charge); the code is the atom type passed to the evaluator
 
     Returns
     -------
@@ -82,6 +91,8 @@ def extract_mace_data(
 
         if compression_margin is not None:
             raise ValueError("PolarMACE models have no compressed first-layer basis")
+        if node_features or node_classes is not None:
+            raise ValueError("PolarMACE models have no node-feature export or node classes")
         return extract_mace_data_polar(model, atomic_numbers, num_spline_points, r_min)
 
     ### ----- CHECK FOR COMPATIBILITY -----
@@ -92,8 +103,10 @@ def extract_mace_data(
     ):
         from .extract_mace_nonlinear import extract_mace_data_nonlinear
 
+        if node_classes is not None:
+            raise ValueError("node classes are implemented for standard MACE models only")
         return extract_mace_data_nonlinear(
-            model, atomic_numbers, num_spline_points, r_min
+            model, atomic_numbers, num_spline_points, r_min, node_features
         )
 
     if len(model.interactions) != 2:
@@ -153,13 +166,22 @@ def extract_mace_data(
 
     ### ----- ATOMIC NUMBERS AND ENERGIES -----
 
-    atomic_numbers = sorted(atomic_numbers)
-    if len(atomic_numbers) == 0:
-        atomic_numbers = sorted(model.atomic_numbers.tolist())
-        logging.warning(f"No atomic_numbers, including all: {atomic_numbers}")
+    if node_classes is None:
+        atomic_numbers = sorted(atomic_numbers)
+        if len(atomic_numbers) == 0:
+            atomic_numbers = sorted(model.atomic_numbers.tolist())
+            logging.warning(f"No atomic_numbers, including all: {atomic_numbers}")
+        index = {a: model.atomic_numbers.tolist().index(a) for a in atomic_numbers}
+    else:
+        if atomic_numbers:
+            raise ValueError("give either species or node_classes")
+        node_classes = sorted(node_classes, key=lambda c: int(c[0]))
+        atomic_numbers = [int(c[0]) for c in node_classes]
+        index = {int(c): model.atomic_numbers.tolist().index(int(z)) for c, z, _ in node_classes}
+        output["node_classes"] = [[int(c), int(z)] for c, z, _ in node_classes]
     atomic_energies = [
         torch.atleast_1d(model.atomic_energies_fn.atomic_energies.squeeze())[
-            model.atomic_numbers.tolist().index(a)
+            index[a]
         ].item()
         + model.scale_shift.shift.item()
         for a in atomic_numbers
@@ -171,6 +193,8 @@ def extract_mace_data(
     ### --- ZBL ---
 
     if hasattr(model, "pair_repulsion") and model.pair_repulsion:
+        if node_classes is not None:
+            raise ValueError("node classes are not implemented for ZBL models")
         if not isinstance(model.pair_repulsion_fn, ZBLBasis):
             raise Exception("Only ZBL pair_repulsion is supported.")
         output["has_zbl"] = True
@@ -197,8 +221,8 @@ def extract_mace_data(
         for a_j in atomic_numbers:
             if a_j < a_i:
                 continue
-            model_i = model.atomic_numbers.tolist().index(a_i)
-            model_j = model.atomic_numbers.tolist().index(a_j)
+            model_i = index[a_i]
+            model_j = index[a_j]
             bessels = model.radial_embedding(
                 torch.tensor(r, dtype=torch.float64, device=device).unsqueeze(-1),
                 torch.eye(len(model.atomic_numbers), device=device),
@@ -243,8 +267,19 @@ def extract_mace_data(
         )
         / np.sqrt(num_channels)
     )
-    indices = [model.atomic_numbers.tolist().index(a) for a in atomic_numbers]
-    H0_weights = H0_weights[indices, :]
+    indices = [index[a] for a in atomic_numbers]
+    if node_classes is None:
+        H0_weights = H0_weights[indices, :]
+    else:
+        h0 = np.array([np.asarray(h, dtype=np.float64) for _, _, h in node_classes])
+        H0_weights = (
+            h0
+            @ np.reshape(
+                model.interactions[0].linear_up.weight.numpy(force=True),
+                [num_channels, num_channels],
+            )
+            / np.sqrt(num_channels)
+        )
     output["H0_weights"] = H0_weights.flatten().tolist()
 
     ### ----- Phi0 -----
@@ -264,8 +299,8 @@ def extract_mace_data(
             for a_j in atomic_numbers:
                 if a_j < a_i:
                     continue
-                model_i = model.atomic_numbers.tolist().index(a_i)
-                model_j = model.atomic_numbers.tolist().index(a_j)
+                model_i = index[a_i]
+                model_j = index[a_j]
                 bessels = model.radial_embedding(
                     torch.tensor(r, dtype=torch.float64, device=device).unsqueeze(-1),
                     torch.eye(len(model.atomic_numbers), device=device),
@@ -289,7 +324,7 @@ def extract_mace_data(
         output["A0_spline_derivs"] = A0_spline_derivs
     A0_weights = []
     for i, a in enumerate(atomic_numbers):
-        model_i = model.atomic_numbers.tolist().index(a)
+        model_i = index[a]
         A0_weights.append([])
         for l, _, w in (
             model.interactions[0].skip_tp.weight_views(yield_instruction=True)
@@ -325,13 +360,14 @@ def extract_mace_data(
             r_min,
             compression_margin,
             spline_bc_type,
+            index,
         )
     )
 
     #### ----- M0 -----
 
     logging.info("M0")
-    elements = [model.atomic_numbers.tolist().index(a) for a in atomic_numbers]
+    elements = indices
     output.update(
         symmetric_contraction(0, model.products[0].symmetric_contractions, elements)
     )
@@ -354,27 +390,35 @@ def extract_mace_data(
     if first_residual:
         with torch.no_grad():
             eye = torch.eye(len(model.atomic_numbers), dtype=torch.float64)
-            sc0 = (
-                model.interactions[0]
-                .skip_tp(model.node_embedding(eye), eye)[:, :num_channels]
-                .numpy(force=True)
-            )
-        output["H1_bias"] = [(sc0[i] @ weights_1[0]).tolist() for i in indices]
+            if node_classes is None:
+                sc0 = (
+                    model.interactions[0]
+                    .skip_tp(model.node_embedding(eye), eye)[:, :num_channels]
+                    .numpy(force=True)
+                )
+                sc0 = [sc0[i] for i in indices]
+            else:
+                sc0 = list(
+                    model.interactions[0]
+                    .skip_tp(torch.tensor(h0), eye[indices])[:, :num_channels]
+                    .numpy(force=True)
+                )
+        output["H1_bias"] = [(s @ weights_1[0]).tolist() for s in sc0]
         W_skip = model.interactions[1].skip_tp.weight_view_for_instruction(0)
         output["H2_bias"] = [
             (
-                sc0[i]
+                s
                 @ W_skip[:, i, :].numpy(force=True)
                 / np.sqrt(len(model.atomic_numbers) * num_channels)
             ).tolist()
-            for i in indices
+            for s, i in zip(sc0, indices)
         ]
         readout_1 = model.readouts[0].linear.weight.numpy(force=True) / np.sqrt(
             num_channels
         )
         output["atomic_energies"] = [
-            e + model.scale_shift.scale.item() * float(sc0[i] @ readout_1)
-            for e, i in zip(output["atomic_energies"], indices)
+            e + model.scale_shift.scale.item() * float(s @ readout_1)
+            for e, s in zip(output["atomic_energies"], sc0)
         ]
 
     ### ----- Phi1 -----
@@ -398,8 +442,8 @@ def extract_mace_data(
             for a_j in atomic_numbers:
                 if a_j < a_i:
                     continue
-                model_i = model.atomic_numbers.tolist().index(a_i)
-                model_j = model.atomic_numbers.tolist().index(a_j)
+                model_i = index[a_i]
+                model_j = index[a_j]
                 bessels = model.radial_embedding(
                     torch.tensor(r, dtype=torch.float64, device=device).unsqueeze(-1),
                     torch.eye(len(model.atomic_numbers), device=device),
@@ -447,7 +491,7 @@ def extract_mace_data(
     # H2 weights for M0
     H2_weights_for_M0 = []
     for i, a in enumerate(atomic_numbers):
-        model_i = model.atomic_numbers.tolist().index(a)
+        model_i = index[a]
         w = (
             model.interactions[1]
             .skip_tp.weight_view_for_instruction(0)[:, model_i, :]
@@ -460,9 +504,33 @@ def extract_mace_data(
         )
     output["H2_weights_for_M0"] = H2_weights_for_M0
     # H2 weights for M1
-    output["H2_weights_for_M1"] = (
-        model.products[1].linear.weight.numpy(force=True) / np.sqrt(num_channels)
-    ).tolist()
+    L2 = model.products[1].linear.irreps_out.lmax
+    if L2 not in (0, L_max):
+        raise RuntimeError("The second product must keep L = 0 or L = L_max.")
+    if L2 == 0:
+        output["H2_weights_for_M1"] = (
+            model.products[1].linear.weight.numpy(force=True) / np.sqrt(num_channels)
+        ).tolist()
+    else:
+        output["M1_L_max"] = L2
+        output["H2_weights_for_M1"] = _linear_block(model.products[1].linear, 0).flatten().tolist()
+
+    if node_features:
+        # layer-1 product output NF1_l = M0_l W_lin0[l] (+ sc0 for l = 0), layer-2 product output
+        # NF2_l = M1_l W_lin1[l] + NF1_l W_skip1[a][l] (l <= L2)
+        skip = _skip_blocks(model.interactions[1].skip_tp, num_channels, L2, indices)
+        output["node_feats_1_weights"] = [weights_0[l].flatten().tolist() for l in range(L_max + 1)]
+        output["node_feats_1_bias"] = (
+            [s.tolist() for s in sc0] if first_residual else [[0.0] * num_channels] * len(indices)
+        )
+        output["node_feats_2_weights"] = [
+            _linear_block(model.products[1].linear, l).flatten().tolist() for l in range(L2 + 1)
+        ]
+        output["node_feats_2_skip_weights"] = [[w.flatten().tolist() for w in t] for t in skip]
+        output["node_feats_layout"] = [
+            str(model.products[0].linear.irreps_out),
+            str(model.products[1].linear.irreps_out),
+        ]
 
     ### ----- READOUTS -----
 
@@ -495,6 +563,33 @@ def extract_mace_data(
     output["readout_2_scale_factor"] = act.cst
 
     return output
+
+
+def _linear_block(linear, l):
+    """Weights of the l -> l path of an e3nn Linear between [C x l] irreps (path weight included)."""
+    for ins, w in zip(linear.instructions, linear.weight_views()):
+        if (linear.irreps_in[ins.i_in].ir.l, linear.irreps_out[ins.i_out].ir.l) == (l, l):
+            return (w * ins.path_weight).detach().numpy(force=True)
+    raise RuntimeError(f"No path {l} -> {l} in {linear}.")
+
+
+def _skip_blocks(skip_tp, num_channels, L2, elements):
+    """skip_tp(x, onehot(a)) restricted to the l -> l paths (l <= L2), probed per element: [a][l] (C x C)."""
+    C = num_channels
+    out = []
+    with torch.no_grad():
+        n_in, n_el = skip_tp.irreps_in1.dim, skip_tp.irreps_in2.dim
+        for a in elements:
+            attrs = torch.zeros(C, n_el, dtype=torch.float64)
+            attrs[:, a] = 1.0
+            blocks = []
+            for l in range(L2 + 1):
+                x = torch.zeros(C, n_in, dtype=torch.float64)
+                x[torch.arange(C), C * l * l + torch.arange(C) * (2 * l + 1)] = 1.0
+                y = skip_tp(x, attrs)
+                blocks.append(y[:, C * l * l : C * (l + 1) ** 2 : 2 * l + 1].numpy(force=True))
+            out.append(blocks)
+    return out
 
 
 def phi1_spec(tp, num_channels, l_max, L_max, device=torch.device("cpu")):
@@ -721,10 +816,12 @@ def symmetric_contraction(layer, module, elements, tolerance=1e-6):
 
 
 def first_layer_basis(
-    model, atomic_numbers, output, num_spline_points, r_min, margin, bc_type
+    model, atomic_numbers, output, num_spline_points, r_min, margin, bc_type, index=None
 ):
     mlp = model.interactions[0].conv_tp_weights
     zs = model.atomic_numbers.tolist()
+    if index is None:
+        index = {a: zs.index(a) for a in atomic_numbers}
     r, h = np.linspace(r_min, output["r_cut"], num_spline_points, retstep=True)
     x = (r[:-1, None] + h * np.array([0.25, 0.5, 0.75])).flatten()
     dx = 1e-5
@@ -737,7 +834,7 @@ def first_layer_basis(
         bessels = model.radial_embedding(
             torch.tensor(r, dtype=torch.float64).unsqueeze(-1),
             torch.eye(len(zs)),
-            torch.tensor([[zs.index(a)], [zs.index(b)]]),
+            torch.tensor([[index[a]], [index[b]]]),
             model.atomic_numbers,
         )
         bessels, cutoff = bessels if isinstance(bessels, tuple) else (bessels, None)

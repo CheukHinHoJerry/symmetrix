@@ -19,7 +19,7 @@ def _gate_constants(gate):
 
 
 def extract_mace_data_nonlinear(
-    model, atomic_numbers, num_spline_points=256, r_min=0.5
+    model, atomic_numbers, num_spline_points=256, r_min=0.5, node_features=False
 ):
     from .extract_mace_data import symmetric_contraction
 
@@ -287,9 +287,10 @@ def extract_mace_data_nonlinear(
     # node-feature export (heads reading the backbone): layer-1 product output = M0_l W_lin0[l] + sc0 (l = 0),
     # layer-2 product output = M1 W_lin1 + (layer-1 scalars) W_skip1; the loader checks these against the folded
     # H2_weights_for_M0 = W_lin0[0] W_skip1 and H2_bias = sc0 W_skip1
-    output["node_feats_1_weights"] = [W_lin0[l].flatten().tolist() for l in range(L_max + 1)]
-    output["node_feats_1_bias"] = [sc0[i].tolist() for i in index]
-    output["node_feats_2_skip_weights"] = W_skip1.flatten().tolist()
+    if node_features:
+        output["node_feats_1_weights"] = [W_lin0[l].flatten().tolist() for l in range(L_max + 1)]
+        output["node_feats_1_bias"] = [sc0[i].tolist() for i in index]
+        output["node_feats_2_skip_weights"] = W_skip1.flatten().tolist()
     output["readout_1_weights_for_M0"] = (
         scale * (W_lin0[0] @ readout_1)[:, 0]
     ).tolist()
