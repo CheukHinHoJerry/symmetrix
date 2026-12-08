@@ -24,6 +24,7 @@ struct Evaluator {
         throw std::runtime_error("MACEFoundation: node-feature export needs the CUDA device and a model file "
                                  "extracted with node-feature data");
     }
+    virtual void cancel_features() {}
 };
 
 std::unique_ptr<Evaluator> mace_foundation_cpu(const std::string& file, const std::string& dtype, double skin);

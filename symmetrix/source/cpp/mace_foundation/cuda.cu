@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -166,6 +167,9 @@ struct MACEFoundationCUDA : Evaluator {
                           double* out, bool out_on_device) override;
     double compute_with_adjoint(const double* adj, bool adj_on_device, double* forces, double* virial,
                                 double* energies) override;
+    void cancel_features() override;
+    template <class F> bool dispatch(F&& f) const;
+    void check_device_pointer(const void* p) const;
     void prepare(int n, const double* x, const int* numbers, const double* cell, const bool* pbc);
     std::vector<const void*> graph_key(const Atoms&, const Graph<Precision>&) const;
     template <class Sh> double compute_shape(int, const double*, const double*, double*, double*, double*);
@@ -193,12 +197,34 @@ struct MACEFoundationCUDA : Evaluator {
     std::vector<const void*> captured_fwd, captured_rev;
     Buffer<double> feat, adj_in;
     bool features_pending = false;
+    int device = 0;
+    std::mutex lock;
 };
 
 template <class Precision, bool mixed>
 MACEFoundationCUDA<Precision, mixed>::MACEFoundationCUDA(const std::string& file, double skin) : mace(file,
         "MACEFoundation: "), skin(skin)
 {
+    CHECK(cudaGetDevice(&device));
+}
+
+template <class Precision, bool mixed>
+template <class F>
+bool MACEFoundationCUDA<Precision, mixed>::dispatch(F&& f) const
+{
+    if (mace.full) return with_full_preset(mace.num_channels, mace.L_max, mace.num_channels_node, f);
+    return with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, f);
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::check_device_pointer(const void* p) const
+{
+    cudaPointerAttributes a;
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess or a.type != cudaMemoryTypeDevice or a.device != device) {
+        cudaGetLastError();
+        throw std::invalid_argument("MACEFoundation: the feature/adjoint pointer is not device memory on the "
+                                    "evaluator's GPU " + std::to_string(device));
+    }
 }
 
 template <class Precision, bool mixed>
@@ -213,12 +239,14 @@ template <class Precision, bool mixed>
 double MACEFoundationCUDA<Precision, mixed>::compute(int n, const double* x, const int* numbers,
                                                      const double* cell, const bool* pbc,
                                                  double* forces, double* virial, double* energies) {
+    const std::lock_guard<std::mutex> guard(lock);
+    CHECK(cudaSetDevice(device));
     std::fill(virial, virial + 6, 0.0);
     features_pending = false;
     if (n == 0) return 0;
     prepare(n, x, numbers, cell, pbc);
     double energy = 0;
-    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
+    dispatch([&](auto s) {
         energy = this->template compute_shape<decltype(s)>(n, x, cell, forces, virial, energies);
     });
     return energy;
@@ -307,30 +335,46 @@ void MACEFoundationCUDA<Precision, mixed>::compute_features(int n, const double*
                                                             const double* cell, const bool* pbc, double* out,
                                                             bool out_on_device)
 {
-    features_pending = false;
+    const std::lock_guard<std::mutex> guard(lock);
+    CHECK(cudaSetDevice(device));
+    if (features_pending)
+        throw std::runtime_error("MACEFoundation: a forward pass is pending; finish it with compute_with_adjoint or "
+                                 "cancel_features first");
     if (not mace.has_features)
         throw std::runtime_error("MACEFoundation: the model file has no node-feature data; extract it again with "
-                                 "this Symmetrix");
+                                 "this Symmetrix (node_features=True)");
     if (n == 0) throw std::invalid_argument("MACEFoundation: compute_features needs at least one atom");
+    if (out_on_device) check_device_pointer(out);
     prepare(n, x, numbers, cell, pbc);
+    if (mace.N != n) throw std::logic_error("MACEFoundation: internal node count differs from the atom count");
     mace.reserve_features();
-    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
+    dispatch([&](auto s) {
         this->template features_shape<decltype(s)>(n, x, cell, out, out_on_device);
     });
     features_pending = true;
 }
 
 template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::cancel_features()
+{
+    const std::lock_guard<std::mutex> guard(lock);
+    features_pending = false;
+}
+
+template <class Precision, bool mixed>
 double MACEFoundationCUDA<Precision, mixed>::compute_with_adjoint(const double* adj, bool adj_on_device,
                                                                   double* forces, double* virial, double* energies)
 {
+    const std::lock_guard<std::mutex> guard(lock);
+    CHECK(cudaSetDevice(device));
     if (not features_pending)
         throw std::runtime_error("MACEFoundation: compute_with_adjoint must follow compute_features (one call each, "
                                  "same evaluator, no other compute in between)");
+    if (adj_on_device) check_device_pointer(adj);
     features_pending = false;
     std::fill(virial, virial + 6, 0.0);
     double energy = 0;
-    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
+    dispatch([&](auto s) {
         energy = this->template adjoint_shape<decltype(s)>(adj, adj_on_device, forces, virial, energies);
     });
     return energy;
@@ -392,9 +436,10 @@ double MACEFoundationCUDA<Precision, mixed>::adjoint_shape(const double* adj, bo
     const Model<Precision> M = mace.model();
     Graph<Precision> G = mace.graph();
     G.M0_inj = mace.M0_inj;
+    if (not mace.gated) G.M1_inj = mace.M1_inj;
     const Atoms A{xd, celld, nl_first, nl_j, nl_S, fd};
     std::vector<const void*> key = graph_key(A, G);
-    key.insert(key.end(), {mace.GIN1.p, mace.GIN2.p, mace.M0_inj.p, src});
+    key.insert(key.end(), {mace.GIN1.p, mace.GIN2.p, mace.M0_inj.p, G.M1_inj, src});
     if (key != captured_rev) {
         if (graph_rev) CHECK(cudaGraphExecDestroy(graph_rev));
         graph_rev = nullptr;

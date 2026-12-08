@@ -1233,6 +1233,8 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
     atomic_numbers = js.at("atomic_numbers").get<std::vector<int>>();
     num_channels_node = js.contains("num_channels_node") ? js.at("num_channels_node").get<int>() : num_channels;
     ordered = js.contains("ordered_pairs") and js.at("ordered_pairs").get<bool>();
+    if (js.value("M1_L_max", 0) > 0)
+        throw std::runtime_error(prefix + "models whose second product keeps L > 0 run on CUDA only");
     const int C = num_channels;
     const int CN = num_channels_node;
     int num_paths = 0;

@@ -477,13 +477,14 @@ template <> struct Tables<2> {
         {4, 160, 5}};
 };
 
-template <int C_, int L_max_, int CN_ = C_, bool gated_ = false> struct Shape : Tables<L_max_> {
+template <int C_, int L_max_, int CN_ = C_, bool gated_ = false, bool full_ = false> struct Shape : Tables<L_max_> {
     using T = Tables<L_max_>;
     static constexpr int C = C_;
     static constexpr int CN = CN_;
     static constexpr int L_max = L_max_;
     static constexpr int num_LM = (L_max_ + 1)*(L_max_ + 1);
     static constexpr bool gated = gated_;
+    static constexpr bool full = full_;  // the second product keeps L <= L_max (e.g. mace-scf LocalSplitCharges)
     static constexpr int width(int l) { return l == 0 and gated ? 4*CN : CN; }
     static constexpr int num_e(int l) {
         int n = 0;
@@ -515,6 +516,15 @@ template <class F> bool with_preset(int C, int L_max, int CN, F&& f) {
     return std::apply([&](auto... s) {
         return ((s.C == C and s.L_max == L_max and s.CN == CN and (f(s), true)) or ...);
     }, Presets{});
+}
+
+using FullPresets = std::tuple<Shape<64, 1, 64, false, true>, Shape<512, 1, 512, false, true>>;
+constexpr const char* full_preset_names = "64/1 and 512/1 with L = 1 in the second product";
+
+template <class F> bool with_full_preset(int C, int L_max, int CN, F&& f) {
+    return std::apply([&](auto... s) {
+        return ((s.C == C and s.L_max == L_max and s.CN == CN and (f(s), true)) or ...);
+    }, FullPresets{});
 }
 
 }  // namespace
