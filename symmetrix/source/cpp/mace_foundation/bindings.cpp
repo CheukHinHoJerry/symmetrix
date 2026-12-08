@@ -174,6 +174,29 @@ namespace py = pybind11;
 
 template <class T> using Array = py::array_t<T, py::array::c_style | py::array::forcecast>;
 
+// device pointer of a C-contiguous float64 [rows][cols] array exposing __cuda_array_interface__ (e.g. a torch tensor)
+static double* cuda_array(const py::object& o, long rows, long cols, bool writable)
+{
+    if (not py::hasattr(o, "__cuda_array_interface__"))
+        throw std::invalid_argument("expected a CUDA array (__cuda_array_interface__) or a host array");
+    const auto cai = o.attr("__cuda_array_interface__").cast<py::dict>();
+    const auto shape = cai["shape"].cast<py::tuple>();
+    const auto data = cai["data"].cast<py::tuple>();
+    const auto ptr = data[0].cast<std::uintptr_t>();
+    const bool readonly = data[1].cast<bool>();
+    bool contiguous = not cai.contains("strides") or cai["strides"].is_none();
+    if (not contiguous) {
+        const auto st = cai["strides"].cast<py::tuple>();
+        contiguous = st.size() == 2 and st[0].cast<long>() == 8*cols and st[1].cast<long>() == 8;
+    }
+    if (shape.size() != 2 or shape[0].cast<long>() != rows or shape[1].cast<long>() != cols
+        or cai["typestr"].cast<std::string>() != "<f8" or not contiguous or (writable and readonly) or not ptr)
+        throw std::invalid_argument("expected a C-contiguous" + std::string(writable ? ", writable" : "")
+                                    + " float64 CUDA array of shape [" + std::to_string(rows) + ", "
+                                    + std::to_string(cols) + "]");
+    return reinterpret_cast<double*>(ptr);
+}
+
 PYBIND11_MODULE(_mace_foundation, m)
 {
     py::class_<Evaluator>(m, "MACEFoundation")
@@ -221,15 +244,19 @@ PYBIND11_MODULE(_mace_foundation, m)
         .def_property_readonly("node_feature_dim", &Evaluator::node_feature_dim)
         .def("compute_features",
              [](Evaluator& self, Array<double> x, Array<int> numbers, Array<double> cell, Array<bool> pbc,
-                std::uintptr_t out_ptr) -> py::object {
+                std::uintptr_t out_ptr, py::object out) -> py::object {
             const int n = int(numbers.size());
             if (x.size() != 3*n or cell.size() != 9 or pbc.size() != 3)
                 throw std::invalid_argument("expected x[n][3], numbers[n], cell[3][3], pbc[3]");
-            if (out_ptr) {
-                py::gil_scoped_release release;
-                self.compute_features(n, x.data(), numbers.data(), cell.data(), pbc.data(),
-                                      reinterpret_cast<double*>(out_ptr), true);
-                return py::none();
+            if (out_ptr and not out.is_none()) throw std::invalid_argument("give at most one of out and out_ptr");
+            double* dst = out.is_none() ? reinterpret_cast<double*>(out_ptr)
+                                        : cuda_array(out, n, self.node_feature_dim(), true);
+            if (dst) {
+                {
+                    py::gil_scoped_release release;
+                    self.compute_features(n, x.data(), numbers.data(), cell.data(), pbc.data(), dst, true);
+                }
+                return out;
             }
             Array<double> f({n, self.node_feature_dim()});
             {
@@ -238,15 +265,23 @@ PYBIND11_MODULE(_mace_foundation, m)
             }
             return std::move(f);
         }, py::arg("x"), py::arg("numbers"), py::arg("cell"), py::arg("pbc"), py::arg("out_ptr") = 0,
-           "Forward pass; returns node_feats[n][node_feature_dim] (host) or writes them to the device pointer "
-           "out_ptr (synchronised on return). Must be followed by compute_with_adjoint.")
+           py::arg("out") = py::none(),
+           "Forward pass; returns node_feats[n][node_feature_dim] (host), or writes them to out (a C-contiguous float64 "
+           "CUDA array [n][node_feature_dim] on the evaluator's GPU, returned) or to the raw device pointer out_ptr "
+           "(same contract, unchecked extent); synchronised on return. Must be followed by compute_with_adjoint or "
+           "cancel_features.")
+        .def("cancel_features", &Evaluator::cancel_features, "Drops a pending compute_features.")
         .def("compute_with_adjoint",
              [](Evaluator& self, py::object adjoint, std::uintptr_t adjoint_ptr, bool energies) {
             if (adjoint.is_none() == (adjoint_ptr == 0))
-                throw std::invalid_argument("give exactly one of adjoint (host array) and adjoint_ptr (device)");
+                throw std::invalid_argument("give exactly one of adjoint (host or CUDA array) and adjoint_ptr (device)");
             const int n = self.pending_feature_atoms();
             if (n <= 0)
                 throw std::runtime_error("MACEFoundation: compute_with_adjoint must follow compute_features");
+            if (py::hasattr(adjoint, "__cuda_array_interface__")) {
+                adjoint_ptr = reinterpret_cast<std::uintptr_t>(cuda_array(adjoint, n, self.node_feature_dim(), false));
+                adjoint = py::none();
+            }
             Array<double> a;
             if (not adjoint.is_none()) {
                 a = Array<double>::ensure(adjoint);
@@ -266,9 +301,11 @@ PYBIND11_MODULE(_mace_foundation, m)
             }
             return py::make_tuple(energy, forces, virial, energies ? py::object(e) : py::none());
         }, py::arg("adjoint") = py::none(), py::arg("adjoint_ptr") = 0, py::arg("energies") = false,
-           "Finishes the evaluation started by compute_features with dE/dnode_feats = adjoint (host [n][dim]) or "
-           "adjoint_ptr (device, fp64 [n][dim], ready on return of the caller's stream); returns (energy, forces, "
-           "virial, energies) of the backbone with forces/virial including -d<node_feats, adjoint>.");
+           "Finishes the evaluation started by compute_features with dE/dnode_feats = adjoint (host [n][dim] or a "
+           "C-contiguous float64 CUDA array [n][dim] on the evaluator's GPU) or adjoint_ptr (raw device pointer, same "
+           "contract, unchecked extent); device data must be ready when called (the caller synchronises its stream); "
+           "returns (energy, forces, virial, energies) of the backbone with forces/virial including "
+           "-d<node_feats, adjoint>.");
 
     m.def("neighbor_list", [](Array<double> x, Array<double> cell, Array<bool> pbc, double cutoff) {
         const int n = int(x.size()/3);

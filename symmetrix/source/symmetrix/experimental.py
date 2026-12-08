@@ -45,18 +45,21 @@ class MACEFoundation(BaseCalculator):
         """Forward pass on atoms; returns the node_feats [n, node_feature_dim] (float64, input atom order, mace's
         e3nn layout). out=None: a numpy array; else a contiguous float64 CUDA torch tensor of that shape on the
         evaluator's device, written in place (ready when this returns) and returned. Follow with
-        compute_with_adjoint (no other compute on this calculator in between)."""
+        compute_with_adjoint or cancel_features (no other compute on this calculator in between)."""
         a = atoms
-        self._feature_natoms = None
         if out is None:
             f = self.evaluator.compute_features(a.positions, a.numbers, a.cell.array, a.pbc)
         else:
             _check_device_tensor(out, (len(a), self.node_feature_dim))
-            self.evaluator.compute_features(a.positions, a.numbers, a.cell.array, a.pbc, out.data_ptr())
-            f = out
+            f = self.evaluator.compute_features(a.positions, a.numbers, a.cell.array, a.pbc, out=out)
         self._feature_natoms = len(a)
-        self._feature_atoms = a
+        self._feature_volume = a.get_volume() if a.pbc.all() else None
         return f
+
+    def cancel_features(self):
+        """Drops a pending compute_features."""
+        self.evaluator.cancel_features()
+        self._feature_natoms = None
 
     def compute_with_adjoint(self, adjoint, energies=False):
         """Finishes the evaluation started by compute_features with adjoint = dE_head/dnode_feats (numpy array, or a
@@ -66,29 +69,29 @@ class MACEFoundation(BaseCalculator):
         if self._feature_natoms is None:
             raise RuntimeError("compute_with_adjoint must follow compute_features")
         shape = (self._feature_natoms, self.node_feature_dim)
-        a = self._feature_atoms
-        self._feature_natoms = None
+        volume = self._feature_volume
         if getattr(adjoint, "is_cuda", False):
             import torch
 
             _check_device_tensor(adjoint, shape)
             torch.cuda.current_stream(adjoint.device).synchronize()
-            res = self.evaluator.compute_with_adjoint(adjoint_ptr=adjoint.data_ptr(), energies=energies)
+            res = self.evaluator.compute_with_adjoint(adjoint, energies=energies)
         else:
             adjoint = np.ascontiguousarray(adjoint, dtype=np.float64)
             if adjoint.shape != shape:
                 raise ValueError(f"expected an adjoint of shape {shape}, not {adjoint.shape}")
             res = self.evaluator.compute_with_adjoint(adjoint=adjoint, energies=energies)
+        self._feature_natoms = None
         energy, forces, virial, eatoms = res
         out = {"energy": energy, "forces": forces, "virial": virial}
         if eatoms is not None:
             out["energies"] = eatoms
-        if a.pbc.all():
-            out["stress"] = _stress(virial, a)
+        if volume is not None:
+            out["stress"] = -virial[[0, 1, 2, 5, 4, 3]] / volume
         return out
 
     _feature_natoms = None
-    _feature_atoms = None
+    _feature_volume = None
 
 
 def _check_device_tensor(t, shape):
